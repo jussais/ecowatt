@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EcoWatt – Energy Waste Detector</title>
+<style>
+:root{--bg:#f6f8f7;--card:#fff;--ink:#14231b;--mute:#5d6e65;--line:#dfe7e2;--accent:#1f8a5b;--warn:#d64545;--code:#eef3f0}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1713;--card:#17221c;--ink:#e6efe9;--mute:#97a99f;--line:#26362d;--accent:#3fc08a;--warn:#ff6b6b;--code:#0f1713}}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+.wrap{max-width:980px;margin:0 auto;padding:0 20px}
+header{padding:56px 0 28px}
+h1{font-size:2.2rem;margin:0 0 8px;letter-spacing:-.02em}
+h1 span{color:var(--accent)}
+.sub{color:var(--mute);max-width:620px;margin:0 0 24px}
+.btns{display:flex;gap:12px;flex-wrap:wrap}
+button,.btn{font:inherit;font-weight:600;border-radius:10px;border:1px solid var(--accent);padding:10px 18px;cursor:pointer;background:var(--accent);color:#fff}
+.btn.alt{background:transparent;color:var(--accent)}
+.how{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin:28px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px}
+.card h3{margin:0 0 4px;font-size:1rem}
+.card p{margin:0;color:var(--mute);font-size:.92rem}
+#dash{display:none;padding-bottom:60px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px;margin-bottom:20px}
+.metric .v{font-size:1.7rem;font-weight:700}
+.metric .l{color:var(--mute);font-size:.85rem}
+.row{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:8px 0 12px}
+select,input[type=range]{font:inherit}
+select{padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+.chart{overflow-x:auto}
+svg{width:100%;min-width:560px;height:auto;display:block}
+.rec{border-left:4px solid var(--accent)}
+.rec.Anomaly{border-left-color:var(--warn)}
+.rec .tag{font-size:.75rem;font-weight:700;text-transform:uppercase;color:var(--mute)}
+.rec .save{float:right;font-weight:700;color:var(--accent)}
+pre{background:var(--code);border-radius:8px;padding:10px 12px;margin:10px 0 0;white-space:pre-wrap;font-size:.85rem}
+.recs{display:grid;gap:12px}
+#err{color:var(--warn);margin-top:10px}
+footer{color:var(--mute);font-size:.85rem;padding:30px 0 50px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>Eco<span>Watt</span></h1>
+  <p class="sub">Detects electricity waste in household or campus usage data, and shows the kWh and cost math behind every recommendation. Runs entirely in your browser.</p>
+  <div class="btns">
+    <button id="demo">Use demo data</button>
+    <label class="btn alt">Upload CSV<input id="file" type="file" accept=".csv" hidden></label>
+  </div>
+  <div id="err"></div>
+  <div class="how">
+    <div class="card"><h3>1 · Baseline draw</h3><p>Devices still pulling power at night versus their standby target.</p></div>
+    <div class="card"><h3>2 · Peak shifting</h3><p>Flexible loads (dishwasher, laundry, EV) running at peak tariff.</p></div>
+    <div class="card"><h3>3 · Anomaly spikes</h3><p>Usage far above normal for that zone, hour and day type.</p></div>
+  </div>
+</header>
+
+<section id="dash">
+  <div class="metrics">
+    <div class="card metric"><div class="v" id="mKwh"></div><div class="l">Total usage</div></div>
+    <div class="card metric"><div class="v" id="mCost"></div><div class="l">Total cost</div></div>
+    <div class="card metric"><div class="v" id="mSave"></div><div class="l">Identified savings (mixed monthly + one-off)</div></div>
+  </div>
+  <div class="card">
+    <div class="row">
+      <label>Zone <select id="zone"></select></label>
+      <label>Sensitivity (z-score) <input id="z" type="range" min="2" max="8" step="0.5" value="4"> <b id="zv">4</b></label>
+    </div>
+    <div class="chart" id="chart"></div>
+    <div style="color:var(--mute);font-size:.85rem">Red dots = detected anomalies. Hover for details.</div>
+  </div>
+  <h2>Recommendations</h2>
+  <div class="recs" id="recs"></div>
+</section>
+
+<footer>Upload format: <code>timestamp,zone,kwh,tariff_rate</code> (hourly rows, ISO timestamps). Zone rules (standby targets, flexible loads) are set in the <code>ZONES</code> object in this file.</footer>
+</div>
+
+<script>
+const CUR = "$";
+// Per-zone rules: edit these for your own data.
+const ZONES = {
+  fridge: {}, lighting: {}, hvac: {},
+  office_electronics: { standby: 0.03 },
+  dishwasher_laundry: { flexible: true }
+};
+const NIGHT = [1,2,3,4,5], IDLE_H = 8;
+let DATA = [];
+
+/* ---------- data ---------- */
+const tariff = h => (h >= 17 && h < 21) ? 0.30 : (h >= 23 || h < 7) ? 0.10 : 0.18;
+function mulberry(a){return()=>{a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+function synth(days = 28){
+  const r = mulberry(42);
+  const g = s => s * Math.sqrt(-2*Math.log(r()+1e-12)) * Math.cos(2*Math.PI*r());
+  const rows = [], flex = new Array(days*24).fill(0);
+  for(let d=0; d<days; d++) if(r()<0.7){ const i=d*24+(r()<0.5?18:19); flex[i]=1.1+g(.05); flex[i+1]=1.1+g(.05); }
+  for(let i=0; i<days*24; i++){
+    const d=Math.floor(i/24), h=i%24, t=new Date(2025,2,3+d,h), wk=((t.getDay()+6)%7)<5;
+    const work = h>=9 && h<=17 && wk;
+    const v = {
+      fridge: .10+g(.01),
+      lighting: (h>=18?.25:.03)+g(.01),
+      hvac: (work?.8:.1)+g(.05),
+      office_electronics: (work?.40:.15)+g(.01),
+      dishwasher_laundry: flex[i]
+    };
+    if(i>=20*24+2 && i<20*24+5) v.hvac = 2.8;   // injected: AC left on at 2am
+    for(const z in v) rows.push({t:t.getTime(), zone:z, kwh:Math.max(0,v[z]), rate:tariff(h)});
+  }
+  return rows;
+}
+function parseCSV(text){
+  const L = text.trim().split(/\r?\n/), H = L[0].split(",").map(s=>s.trim().toLowerCase());
+  const need = ["timestamp","zone","kwh","tariff_rate"], idx = need.map(n=>H.indexOf(n));
+  if(idx.includes(-1)) throw new Error("CSV must have columns: "+need.join(", "));
+  const rows = [];
+  for(const line of L.slice(1)){
+    const c = line.split(","), t = new Date(c[idx[0]]).getTime(), k = parseFloat(c[idx[2]]), p = parseFloat(c[idx[3]]);
+    if(!isNaN(t) && !isNaN(k) && !isNaN(p)) rows.push({t, zone:c[idx[1]].trim(), kwh:k, rate:p});
+  }
+  if(!rows.length) throw new Error("No valid rows found.");
+  return rows;
+}
+
+/* ---------- detectors ---------- */
+const med = a => { const s=[...a].sort((x,y)=>x-y), m=s.length>>1; return s.length%2?s[m]:(s[m-1]+s[m])/2; };
+function anomalies(rows, zt){
+  const key = r => { const d=new Date(r.t); return r.zone+"|"+d.getHours()+"|"+(d.getDay()%6===0); };
+  const grp = {};
+  rows.forEach(r => { if(!ZONES[r.zone]?.flexible) (grp[key(r)] ??= []).push(r.kwh); });
+  const stats = {};
+  for(const k in grp){ const m=med(grp[k]); stats[k]={m, mad:med(grp[k].map(x=>Math.abs(x-m)))}; }
+  const out = [];
+  rows.forEach(r => {
+    if(ZONES[r.zone]?.flexible) return;   // intermittent loads handled by peak-shifting rule
+    const s = stats[key(r)], sigma = Math.max(1.4826*s.mad, 0.02), z = (r.kwh-s.m)/sigma, ex = r.kwh-s.m;
+    if(z>zt && ex>0.3) out.push({...r, expected:s.m, z, excess:ex});
+  });
+  return out;
+}
+function recommend(rows, an){
+  const recs = [], days = new Set(rows.map(r=>new Date(r.t).toDateString())).size;
+  const rates = rows.map(r=>r.rate), peak = Math.max(...rates), off = Math.min(...rates);
+  const f = (n,d=2)=>n.toFixed(d);
+  for(const z in ZONES){
+    const meta = ZONES[z], zr = rows.filter(r=>r.zone===z);
+    if(!zr.length) continue;
+    if(meta.standby !== undefined){
+      const night = zr.filter(r=>NIGHT.includes(new Date(r.t).getHours()));
+      const base = med(night.map(r=>r.kwh)), rate = night.reduce((a,r)=>a+r.rate,0)/night.length;
+      if(base > 2*meta.standby){
+        const kwh = (base-meta.standby)*IDLE_H*30;
+        recs.push({pattern:"Baseline draw", zone:z, cost:kwh*rate,
+          tip:`'${z}' draws ${f(base)} kWh/h at night (target ${f(meta.standby)}). Put it on a switched power strip or timer.`,
+          math:`(${f(base)} - ${f(meta.standby)}) kWh/h x ${IDLE_H} h x 30 d = ${f(kwh,1)} kWh\nx ${CUR}${f(rate)} = ${CUR}${f(kwh*rate)}/month`});
+      }
+    }
+    if(meta.flexible){
+      const kwhPeak = zr.filter(r=>r.rate>=peak).reduce((a,r)=>a+r.kwh,0)*30/days;
+      if(kwhPeak>1){
+        const s = kwhPeak*(peak-off);
+        recs.push({pattern:"Peak shifting", zone:z, cost:s,
+          tip:`'${z}' uses ${f(kwhPeak,1)} kWh/month at peak tariff. Use delay-start to run it off-peak.`,
+          math:`${f(kwhPeak,1)} kWh x (${CUR}${f(peak)} - ${CUR}${f(off)}) = ${CUR}${f(s)}/month\n(kWh unchanged; cost only)`});
+      }
+    }
+  }
+  const a = [...an].sort((x,y)=>x.zone<y.zone?-1:x.zone>y.zone?1:x.t-y.t), evs = [];
+  a.forEach(r => { const l=evs[evs.length-1];
+    if(l && l.zone===r.zone && r.t-l.rows[l.rows.length-1].t===3600000) l.rows.push(r); else evs.push({zone:r.zone, rows:[r]}); });
+  evs.forEach(e => {
+    const kwh=e.rows.reduce((s,r)=>s+r.excess,0), cost=e.rows.reduce((s,r)=>s+r.excess*r.rate,0);
+    const t0=new Date(e.rows[0].t), t1=new Date(e.rows[e.rows.length-1].t);
+    recs.push({pattern:"Anomaly", zone:e.zone, cost,
+      tip:`'${e.zone}' ran far above normal ${t0.toLocaleString([], {weekday:"short",day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"})} to ${t1.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}. Check for a device left on or a fault.`,
+      math:`sum(actual - expected) = ${f(kwh)} kWh wasted\nx tariff = ${CUR}${f(cost)} (this event)`});
+  });
+  return recs.sort((x,y)=>y.cost-x.cost);
+}
+
+/* ---------- UI ---------- */
+const $ = id => document.getElementById(id);
+function chart(zone, an){
+  const rows = DATA.filter(r=>r.zone===zone), W=900, H=280, p={l:46,r:12,t:10,b:26};
+  const t0=rows[0].t, t1=rows[rows.length-1].t, ymax=Math.max(...rows.map(r=>r.kwh))*1.1||1;
+  const x=t=>p.l+(t-t0)/(t1-t0||1)*(W-p.l-p.r), y=v=>H-p.b-v/ymax*(H-p.t-p.b);
+  const line = rows.map(r=>x(r.t).toFixed(1)+","+y(r.kwh).toFixed(1)).join(" ");
+  let g = "";
+  for(let i=0;i<=4;i++){ const v=ymax*i/4; g+=`<line x1="${p.l}" x2="${W-p.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${p.l-6}" y="${y(v)+4}" text-anchor="end" font-size="11" fill="var(--mute)">${v.toFixed(1)}</text>`; }
+  for(let i=0;i<=4;i++){ const t=t0+(t1-t0)*i/4; g+=`<text x="${x(t)}" y="${H-6}" text-anchor="middle" font-size="11" fill="var(--mute)">${new Date(t).toLocaleDateString([], {month:"short",day:"numeric"})}</text>`; }
+  const dots = an.filter(a=>a.zone===zone).map(a=>`<circle cx="${x(a.t)}" cy="${y(a.kwh)}" r="5" fill="var(--warn)"><title>${new Date(a.t).toLocaleString()}\n${a.kwh.toFixed(2)} kWh (expected ${a.expected.toFixed(2)}, z=${a.z.toFixed(1)})</title></circle>`).join("");
+  $("chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}">${g}<text x="12" y="14" font-size="11" fill="var(--mute)">kWh/h</text><polyline points="${line}" fill="none" stroke="var(--accent)" stroke-width="1.6"/>${dots}</svg>`;
+}
+function render(){
+  const zt = +$("z").value; $("zv").textContent = zt;
+  const an = anomalies(DATA, zt), recs = recommend(DATA, an);
+  const kwh = DATA.reduce((s,r)=>s+r.kwh,0), cost = DATA.reduce((s,r)=>s+r.kwh*r.rate,0);
+  $("mKwh").textContent = Math.round(kwh).toLocaleString()+" kWh";
+  $("mCost").textContent = CUR+cost.toFixed(2);
+  $("mSave").textContent = recs.length ? CUR+recs.reduce((s,r)=>s+r.cost,0).toFixed(2) : "-";
+  chart($("zone").value, an);
+  $("recs").innerHTML = recs.length ? recs.map(r=>`<div class="card rec ${r.pattern.split(" ")[0]}"><span class="save">~${CUR}${r.cost.toFixed(2)}</span><div class="tag">${r.pattern} · ${r.zone}</div><div>${r.tip}</div><pre>${r.math}</pre></div>`).join("") : `<div class="card">No waste patterns detected.</div>`;
+}
+function load(rows){
+  $("err").textContent = ""; DATA = rows;
+  const zs = [...new Set(rows.map(r=>r.zone))].sort();
+  $("zone").innerHTML = zs.map(z=>`<option>${z}</option>`).join("");
+  $("dash").style.display = "block"; render();
+  $("dash").scrollIntoView({behavior:"smooth"});
+}
+$("demo").onclick = () => load(synth());
+$("zone").onchange = render; $("z").oninput = render;
+$("file").onchange = e => {
+  const f = e.target.files[0]; if(!f) return;
+  f.text().then(t => load(parseCSV(t))).catch(err => { $("err").textContent = err.message; });
+};
+</script>
+</body>
+</html>
